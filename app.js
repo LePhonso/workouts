@@ -1,0 +1,692 @@
+const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const FULL_DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+const CATS = ['Zero Equipment', 'Basics', 'Knee', 'Pro Sports', 'My Programs'];
+const WD_RE = /:\s*((?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)(?:,\s*(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun))*)$/;
+
+// All app state lives in one localStorage entry.
+// act: { [programId]: { start: ISO monday, shift: week offset } } = programs being tracked.
+const S = Object.assign(
+  { act: {}, done: {}, logs: {}, marks: {}, custom: {}, mine: [], unit: 'lb', cat: CATS[0] },
+  JSON.parse(localStorage.getItem('wt') || '{}'),
+);
+if (S.active) { S.act[S.active] = { start: S.start, shift: S.shift || 0 }; delete S.active; delete S.start; delete S.shift; } // v1 data
+delete S.font; // old header-font setting
+const save = () => localStorage.setItem('wt', JSON.stringify(S));
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+const app = document.getElementById('app');
+
+// Line icons (Lucide style, 24px grid, 2px stroke).
+const ICONS = {
+  right: '<path d="m9 18 6-6-6-6"/>', left: '<path d="m15 18-6-6 6-6"/>', down: '<path d="m6 9 6 6 6-6"/>',
+  x: '<path d="M18 6 6 18M6 6l12 12"/>', check: '<path d="M20 6 9 17l-5-5"/>', plus: '<path d="M5 12h14M12 5v14"/>',
+  search: '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',
+  pencil: '<path d="M17 3a2.85 2.85 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/>',
+  trash: '<path d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>',
+  play: '<path d="M7 4v16l13-8z" fill="currentColor"/>', pause: '<path d="M8 5v14M16 5v14" stroke-width="3.5"/>',
+  flame: '<path d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.4-.5-2-1-3-1-2.1-.2-4 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.2.4-2.3 1-3a2.5 2.5 0 0 0 2.5 2.5z"/>',
+  calendar: '<rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/>',
+  reset: '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/>',
+};
+const picon = (p) => `<svg class="picon" viewBox="0 0 256 256" fill="currentColor" aria-hidden="true">${PICONS[p.icon] || PICONS.star}</svg>`;
+const ic = (n, size = 22) => `<svg class="i" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[n]}</svg>`;
+const sheet = document.getElementById('sheet');
+
+// ---------- program data ----------
+function parse(text) {
+  const days = [];
+  for (const raw of text.trim().split('\n')) {
+    const line = raw.trim();
+    if (!line) continue;
+    if (line.startsWith('#')) {
+      const title = line.slice(1).trim();
+      const m = title.match(WD_RE);
+      days.push({ title, wd: m ? m[1].split(/,\s*/) : [], blocks: [] });
+      continue;
+    }
+    const [sets, rest] = line.split('|').map((s) => s.trim());
+    days.at(-1).blocks.push({
+      sets,
+      ex: rest.split(';').map((e) => {
+        const i = e.indexOf(':');
+        return { name: e.slice(0, i).trim(), target: e.slice(i + 1).trim() };
+      }),
+    });
+  }
+  return days;
+}
+const BASE = PROGRAMS.map((p) => ({ ...p, weeks: Object.fromEntries(Object.entries(p.weeks).map(([k, v]) => [k, parse(v)])) }));
+const all = () => [...BASE.map((p) => (S.custom[p.id] ? { ...p, weeks: S.custom[p.id] } : p)), ...S.mine];
+const get = (id) => all().find((p) => p.id === id);
+// Weeks the user may change: built-ins get a saved copy on first edit.
+const editableWeeks = (p) => (p.category === 'My Programs' ? p.weeks : (S.custom[p.id] ||= structuredClone(p.weeks)));
+const plainTitle = (t) => t.replace(WD_RE, '').trim();
+
+// A workout pinned to several weekdays ("Mon, Wed, Fri") becomes one numbered day per weekday,
+// each tracked on its own. Days without exercises (rest days) are not sessions.
+const sessions = (p, v) => (p.weeks[v] || []).flatMap((d, di) =>
+  d.blocks.length ? (d.wd.length > 1 ? d.wd : [d.wd[0]]).map((wd) => ({ d, di, wd })) : []);
+
+// ---------- weeks ----------
+const mondayOf = (d) => { d = new Date(d.getFullYear(), d.getMonth(), d.getDate()); d.setDate(d.getDate() - ((d.getDay() + 6) % 7)); return d; };
+const weekNo = (id) => { const a = S.act[id]; return a ? Math.round((mondayOf(new Date()) - new Date(a.start)) / 6048e5) + 1 + a.shift : 1; };
+const variant = (p, w) => (p.weeks.B && w % 2 === 0 ? 'B' : 'A');
+const bkey = (pid, w, v, si, bi) => `${pid}|${w}|${v}|${si}|${bi}`;
+const blocksDone = (p, w, v, si, s) => s.d.blocks.filter((_, bi) => S.done[bkey(p.id, w, v, si, bi)]).length;
+const sessionDone = (p, w, v, si, s) => blocksDone(p, w, v, si, s) === s.d.blocks.length;
+const required = (s) => !/optional/i.test(s.d.title);
+function weekProgress(p, w) {
+  const v = variant(p, w), ss = sessions(p, v).map((s, si) => ({ s, si })).filter(({ s }) => required(s));
+  return { done: ss.filter(({ s, si }) => sessionDone(p, w, v, si, s)).length, total: ss.length };
+}
+function weekStatus(p, n, cur) {
+  const mark = S.marks[`${p.id}|${n}`];
+  if (mark) return mark;
+  const { done, total } = weekProgress(p, n);
+  if (total && done === total) return 'done';
+  return n < cur ? 'miss' : 'cur';
+}
+// Session to show first: today's weekday if pinned, else the first not finished this week.
+function nextSession(p) {
+  const w = weekNo(p.id), v = variant(p, w), ss = sessions(p, v), t = DAYS[new Date().getDay()];
+  if (ss.some((s) => s.wd)) {
+    const si = ss.findIndex((s) => s.wd === t);
+    return { si, title: si < 0 ? 'Rest' : `Day ${si + 1} · ${plainTitle(ss[si].d.title)}` };
+  }
+  const si = ss.findIndex((s, i) => !sessionDone(p, w, v, i, s));
+  return { si, title: si < 0 ? 'Week complete' : `Day ${si + 1} · ${plainTitle(ss[si].d.title)}` };
+}
+
+// ---------- exercise helpers ----------
+const secs = (t) => { const m = t.match(/(\d+)\s*(?:-\s*\d+\s*)?(mins?|secs?|s)\b/i); return m ? +m[1] * (/^m/i.test(m[2]) ? 60 : 1) : 0; };
+const kind = (t) => (!/rep/i.test(t) && secs(t) ? 'time' : 'reps');
+const defReps = (t) => (/rep/i.test(t) ? (t.match(/\d+/) || [''])[0] : '');
+const fmt = (s) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+const today = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+
+// ---------- views ----------
+let showSample = false, editing = false, searching = false, query = '', ctx = null;
+const openState = {}; // `${pid}|${si}` -> open? (day dropdowns)
+
+function trainView() {
+  const list = query
+    ? all().filter((p) => (p.name + JSON.stringify(p.weeks)).toLowerCase().includes(query.toLowerCase()))
+    : all().filter((p) => p.category === S.cat);
+  const cards = list.map((p) => `
+    <a class="card" href="#/p/${p.id}" style="--c:${p.color}">
+      ${S.act[p.id] ? `<span class="badge">${ic('check', 14)} Active</span>` : ''}
+      <span class="emoji">${picon(p)}</span>
+      <span class="card-title">${esc(p.name)}</span>
+      <span class="card-sub">${p.weeks.B ? 'A/B weeks · ' : ''}${sessions(p, 'A').length} days / week</span>
+    </a>`).join('');
+  const newCard = !query && S.cat === 'My Programs' ? `<button class="card new" data-act="newprog">${ic('plus', 40)}<span class="card-title">New program</span></button>` : '';
+  const active = Object.keys(S.act).map(get).filter(Boolean);
+  const hello = new Date().toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' });
+  return `
+    <header class="home-head pad">
+      <h1 class="date">${hello}</h1>
+    </header>
+    ${backupBanner()}
+    ${statsHTML(active)}
+    <section aria-labelledby="up-next">
+      <h2 class="label pad" id="up-next">Up next</h2>
+      ${active.length ? active.map(todayCard).join('') : `<div class="today empty"><div class="grow"><div class="today-title">No active programs</div><div class="muted">Pick a program below and tap Start.</div></div></div>`}
+    </section>
+    <section aria-labelledby="progs">
+      <div class="row pad sec-head"><h2 class="label" id="progs">Programs</h2>
+        <button class="icon" data-act="search" aria-label="${searching ? 'Close search' : 'Search programs'}">${ic(searching ? 'x' : 'search')}</button></div>
+      ${searching ? `<input id="q" class="search" type="search" aria-label="Search programs or exercises" placeholder="Search programs or exercises" value="${esc(query)}">`
+        : `<div class="chips" role="tablist" aria-label="Category">${CATS.map((c) => `<button role="tab" aria-selected="${c === S.cat}" class="chip ${c === S.cat ? 'on' : ''}" data-act="catpick" data-c="${c}">${c}</button>`).join('')}</div>`}
+      <div class="carousel">${cards || (newCard ? '' : '<p class="muted pad">Nothing here yet.</p>')}${newCard}</div>
+    </section>`;
+}
+
+// ---------- backup reminder ----------
+// backupEvery: days between reminders (0 = off). lastExport / snooze: YYYY-MM-DD.
+const daysSince = (d) => Math.round((new Date(today() + 'T12:00') - new Date(d + 'T12:00')) / 864e5);
+const hasData = () => Object.keys(S.logs).length || Object.values(S.done).some(Boolean) || Object.keys(S.act).length;
+function backupDue() {
+  const every = S.backupEvery ?? 14;
+  if (!every || !hasData() || (S.snooze && today() < S.snooze)) return false;
+  return !S.lastExport || daysSince(S.lastExport) >= every;
+}
+function backupBanner() {
+  if (!backupDue()) return '';
+  const msg = S.lastExport ? `Your last backup was ${daysSince(S.lastExport)} days ago.` : "You haven't backed up yet.";
+  return `<div class="pad"><div class="backup" role="status">${ic('reset', 22)}<div class="grow"><b>Time to back up</b><span class="muted small">${msg} Everything lives only on this phone.</span>
+    <div class="backup-btns"><button class="btn primary" data-act="export">Back up now</button><button class="btn" data-act="snooze">Later</button></div></div></div></div>`;
+}
+
+// This week at a glance, across all active programs.
+function statsHTML(active) {
+  if (!active.length) return '';
+  // Workouts finished this week (optional days count too).
+  let workouts = 0;
+  for (const p of active) {
+    const w = weekNo(p.id), v = variant(p, w);
+    workouts += sessions(p, v).filter((s, si) => sessionDone(p, w, v, si, s)).length;
+  }
+  // Streak: consecutive finished weeks (any active program), counting back from last week.
+  let streak = 0;
+  for (let back = 1; back < 60; back++) {
+    if (active.some((p) => { const n = weekNo(p.id) - back; return n >= 1 && weekStatus(p, n, weekNo(p.id)) === 'done'; })) streak++; else break;
+  }
+  if (active.some((p) => weekStatus(p, weekNo(p.id), weekNo(p.id)) === 'done')) streak++;
+  // Last workout: the last day anything was ticked.
+  const last = S.last || Object.values(S.logs).filter((l) => l.sets.some((x) => x.ok)).map((l) => l.date).sort().at(-1);
+  const ago = last ? Math.round((new Date(today() + 'T12:00') - new Date(last + 'T12:00')) / 864e5) : null;
+  const lastTxt = ago === null ? '–' : ago === 0 ? 'Today' : ago;
+  return `<div class="stats pad">
+    <div class="stat">${ic('check')}<b>${workouts}</b><span>${workouts === 1 ? 'workout' : 'workouts'} this week</span></div>
+    <div class="stat">${ic('flame')}<b>${streak}</b><span>week streak</span></div>
+    <div class="stat ${ago >= 3 ? 'late' : ''}">${ic('calendar')}<b class="${ago === 0 ? 'word' : ''}">${lastTxt}</b><span>${ago === null ? 'no workouts yet' : ago === 0 ? 'last workout' : ago === 1 ? 'day since last workout' : 'days since last workout'}</span></div>
+  </div>`;
+}
+
+function todayCard(p) {
+  const w = weekNo(p.id), n = nextSession(p), { done, total } = weekProgress(p, w);
+  return `<div class="today" style="--c:${p.color}"><a class="today-link" href="#/p/${p.id}/${Math.max(n.si, 0)}" aria-label="Open ${esc(p.name)}, ${esc(n.title)}"></a>
+    <span class="mini">${picon(p)}</span>
+    <div class="grow">
+      <div class="eyebrow">${esc(p.name)} · Week ${w}${p.weeks.B ? ' ' + variant(p, w) : ''}</div>
+      <div class="today-title">${esc(n.title)}</div>
+      <div class="bar" role="progressbar" aria-label="Days done this week" aria-valuenow="${done}" aria-valuemax="${total}"><i style="width:${total ? (done / total) * 100 : 0}%"></i></div>
+      <div class="muted small">${done} of ${total} days done</div>
+    </div>
+    <span class="go" aria-hidden="true">${ic('play', 18)}</span>
+    <button class="remove" data-act="unpin" data-id="${p.id}" aria-label="Remove ${esc(p.name)} from Up next">${ic('x', 16)}</button></div>`;
+}
+
+function programView(id, focus) {
+  const p = get(id);
+  if (!p) { location.hash = '#/'; return ''; }
+  const active = !!S.act[id], w = weekNo(id), v = variant(p, w);
+  ctx = { pid: id, wk: active ? w : 0, v };
+  const sibs = p.group ? all().filter((x) => x.group === p.group) : [];
+  const tabs = sibs.length > 1 ? `
+    <h2 class="label">Program progressions</h2>
+    <div class="tabs">${sibs.map((s) => `<a href="#/p/${s.id}" class="${s.id === id ? 'on' : ''}" ${s.id === id ? 'aria-current="page"' : ''}>${esc(s.name)}</a>`).join('')}</div>` : '';
+  let weeks = '';
+  if (active) {
+    let circles = '';
+    for (let n = Math.max(1, w - 5); n <= w; n++) {
+      const st = weekStatus(p, n, w), label = st === 'done' ? 'done' : st === 'miss' ? 'missed' : 'in progress';
+      circles += `<button class="wk ${st}" data-act="wk" data-n="${n}" aria-label="Week ${n}, ${label}">${st === 'done' ? ic('check') : st === 'miss' ? ic('x') : n}<small>Wk ${n}</small></button>`;
+    }
+    const { done, total } = weekProgress(p, w);
+    weeks = `<div class="row sec-row"><h2 class="label">Weeks</h2><button class="icon ghost" data-act="setweek" aria-label="Set current week">${ic('calendar', 20)}</button></div>
+      <div class="weeks">${circles}</div>
+      <div class="bar big" role="progressbar" aria-label="Days done this week" aria-valuenow="${done}" aria-valuemax="${total}"><i style="width:${total ? (done / total) * 100 : 0}%"></i></div>
+      <p class="muted small">This week: ${done} of ${total} days done</p>`;
+  }
+  return `
+    <header class="hero" style="--c:${p.color}">
+      <a class="back" href="#/" aria-label="Back to Train">${ic('left', 26)}</a>
+      <span class="emoji">${picon(p)}</span>
+      <button class="pill ${active ? 'on' : ''}" data-act="start" aria-pressed="${active}">${active ? `${ic('check', 18)} Active` : `${ic('play', 16)} Start program`}</button>
+      <h1>${esc(p.name)}</h1>
+    </header>
+    <div class="pad">
+      ${tabs}
+      ${p.desc ? `<h2 class="label">About</h2><p class="desc">${esc(p.desc)}</p>` : ''}
+      ${weeks}
+      <div class="listhead">
+        <h2 class="label">Week ${active ? w : 1}${p.weeks.B ? ` · Workout ${v}` : ''}</h2>
+        <button class="chip ${editing ? 'on' : ''}" data-act="edit">${editing ? `${ic('check', 16)} Done` : `${ic('pencil', 16)} Edit`}</button></div>
+      ${editing ? editDaysHTML(p) : daysHTML(p, focus)}
+    </div>`;
+}
+
+// Normal mode: one collapsible section per numbered day.
+function daysHTML(p, focus) {
+  const ss = sessions(p, ctx.v), auto = focus !== undefined ? +focus : nextSession(p).si;
+  if (focus !== undefined) openState[`${p.id}|${focus}`] = true;
+  const rest = (p.weeks[ctx.v] || []).filter((d) => !d.blocks.length).map((d) => `<p class="muted rest">${esc(d.title)}</p>`).join('');
+  if (!ss.length) return (rest || '<p class="muted">No workouts yet. Tap Edit to add a day.</p>');
+  return ss.map((s, si) => {
+    const k = `${p.id}|${si}`, open = openState[k] ?? si === auto;
+    const n = blocksDone(p, ctx.wk, ctx.v, si, s), total = s.d.blocks.length, fin = n === total;
+    return `<details class="day ${fin ? 'fin' : ''}" id="day-${si}" data-k="${k}" ${open ? 'open' : ''}>
+      <summary>
+        <span class="dnum" aria-hidden="true">${fin ? ic('check', 20) : si + 1}</span>
+        <span class="dtitle"><b>Day ${si + 1}${s.wd ? ` · ${s.wd}` : ''}</b><span class="muted">${esc(plainTitle(s.d.title))}</span>
+          <span class="bar"><i style="width:${(n / total) * 100}%"></i></span></span>
+        <span class="prog">${fin ? 'Done' : `${n}/${total}`}</span><span class="caret">${ic('down', 20)}</span>
+      </summary>
+      <div class="dbody">${s.d.blocks.map((b, bi) => blockHTML(b, si, s.di, bi)).join('')}</div>
+    </details>`;
+  }).join('') + rest;
+}
+
+// Edit mode: the underlying workouts (a "Mon, Wed, Fri" workout is edited once for all its days).
+function editDaysHTML(p) {
+  const days = p.weeks[ctx.v] || [];
+  return days.map((d, di) => `
+    <section class="day editing">
+      <h3>${esc(d.title)} <button class="icon ghost" data-act="delday" data-d="${di}" aria-label="Delete ${esc(d.title)}">${ic('trash', 18)}</button></h3>
+      ${d.wd.length > 1 ? `<p class="muted small">Used for ${d.wd.length} days (${d.wd.join(', ')}). Changes apply to all of them.</p>` : ''}
+      ${d.blocks.map((b, bi) => blockHTML(b, -1, di, bi)).join('')}
+      <button class="link" data-act="addex" data-d="${di}">${ic('plus', 18)} Add exercise</button>
+    </section>`).join('') + `<button class="btn" data-act="addday">${ic('plus', 18)} Add day</button>
+    ${p.category === 'My Programs' ? `<button class="btn danger" data-act="delprog">${ic('trash', 18)} Delete program</button>`
+      : S.custom[p.id] ? `<button class="btn danger" data-act="resetprog">${ic('reset', 18)} Reset to original</button>` : ''}`;
+}
+
+function blockHTML(b, si, di, bi) {
+  const k = bkey(ctx.pid, ctx.wk, ctx.v, si, bi), done = !editing && S.done[k];
+  const at = (ei) => `data-s="${si}" data-d="${di}" data-b="${bi}" data-e="${ei}"`;
+  const rows = b.ex.map((e, ei) => `
+    <div class="ex" ${editing ? '' : `data-act="open" role="button" tabindex="0"`} ${at(ei)}>
+      <div><div class="n">${esc(e.name)}</div><div class="t">${esc(e.target)}</div></div>
+      ${editing ? `<span><button class="icon ghost" data-act="editex" ${at(ei)} aria-label="Edit ${esc(e.name)}">${ic('pencil', 18)}</button><button class="icon ghost" data-act="delex" ${at(ei)} aria-label="Remove ${esc(e.name)}">${ic('x', 18)}</button></span>` : `<span class="chev">${ic('right', 20)}</span>`}
+    </div>`).join('');
+  return `<div class="block ${b.ex.length > 1 ? 'ss' : ''} ${done ? 'done' : ''}">
+    <div class="rail"><button class="circle ${done ? 'on' : ''}" ${editing ? 'disabled' : `data-act="tick" data-k="${k}"`} aria-label="${esc(b.sets)} set${b.sets === '1' ? '' : 's'}${done ? ', done' : ', mark done'}" aria-pressed="${!!done}">${done ? ic('check', 22) : esc(b.sets)}</button></div>
+    <div class="exs">${rows}</div></div>`;
+}
+
+// Made-up logs built from real programs, so an empty History can show what it will look like. Never saved.
+function sampleLogs() {
+  const day = (n) => { const d = new Date(); d.setDate(d.getDate() - n); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+  const make = (pid, dayNo, ago, n, note) => {
+    const p = get(pid), s = sessions(p, 'A')[dayNo - 1];
+    return s.d.blocks.flatMap((b) => b.ex).slice(0, n).map((e, i) => {
+      const timed = kind(e.target) === 'time', count = i % 3 === 2 ? 3 : 2;
+      return { date: day(ago), prog: p.name, day: `Day ${dayNo}`, name: e.name, note: i === 1 ? note : '',
+        sets: Array.from({ length: count }, (_, k) => ({ lb: timed || i === 0 ? '' : String(20 + i * 5 + k * 5), val: timed ? fmt(secs(e.target)) : defReps(e.target) || '10', ok: true })) };
+    });
+  };
+  return [...make('ka-zero', 3, 0, 5, 'Knees felt good today'), ...make('basketball', 2, 1, 4, ''), ...make('ka-zero', 2, 2, 6, 'Left knee a bit stiff on split squats'),
+    ...[7, 9, 11, 14, 18, 22, 25, 30, 33, 39, 44, 46].flatMap((ago, i) => make(i % 3 ? 'ka-zero' : 'basketball', (i % 3) + 1, ago, 4, ''))];
+}
+
+function historyView() {
+  const real = Object.values(S.logs).filter((l) => l.sets.some((s) => s.ok));
+  const logs = real.length ? real : showSample ? sampleLogs() : [];
+  const head = '<header class="home-head pad"><h1 class="h1">History</h1></header>';
+  if (!logs.length) return `${head}<div class="pad"><div class="empty-state">${ic('calendar', 40)}
+    <h2>No workouts logged yet</h2><p class="muted">Tick sets inside an exercise and they'll show up here, grouped by day.</p>
+    <button class="btn" data-act="sample">See an example</button></div></div>`;
+
+  // One workout = one program day on one date.
+  const map = new Map();
+  for (const l of logs) {
+    const k = `${l.date}|${l.prog}|${l.day || ''}`;
+    (map.get(k) || map.set(k, { date: l.date, prog: l.prog, day: l.day || '', items: [] }).get(k)).items.push(l);
+  }
+  const workouts = [...map.values()].sort((a, b) => b.date.localeCompare(a.date));
+  const monday = (d) => mondayOf(new Date(d + 'T12:00')).getTime(), thisMon = mondayOf(new Date()).getTime();
+
+  let html = head + (!real.length ? `<div class="pad"><div class="sample-note">${ic('search', 18)}<span>This is an example, not your data.</span><button data-act="sample">Hide</button></div></div>` : '');
+  html += `<div class="pad">${chartHTML(workouts, monday, thisMon)}`;
+
+  // Chunk the list by week so it's never one long page.
+  let lastWeek = null;
+  for (const w of workouts) {
+    const wk = monday(w.date);
+    if (wk !== lastWeek) {
+      lastWeek = wk;
+      const n = Math.round((thisMon - wk) / 6048e5);
+      const name = n === 0 ? 'This week' : n === 1 ? 'Last week' : `Week of ${new Date(wk).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}`;
+      html += `<h2 class="label">${name}</h2>`;
+    }
+    const p = allPrograms(w.prog), sets = w.items.reduce((n, l) => n + l.sets.filter((s) => s.ok).length, 0);
+    const ago = Math.round((new Date(today() + 'T12:00') - new Date(w.date + 'T12:00')) / 864e5);
+    const when = ago === 0 ? 'Today' : ago === 1 ? 'Yesterday' : new Date(w.date + 'T12:00').toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
+    html += `<details class="hday">
+      <summary>
+        ${p ? `<span class="mini sm" style="--c:${p.color}">${picon(p)}</span>` : ''}
+        <span class="grow"><b>${esc(w.prog)}${w.day ? ` · ${esc(w.day)}` : ''}</b><span class="muted small">${when} · ${w.items.length} exercises · ${sets} sets</span></span>
+        <span class="caret">${ic('down', 20)}</span>
+      </summary>
+      <div class="hbody">${w.items.map((l) => `<div class="hrow"><span class="n">${esc(l.name)}</span>
+        <span class="muted small">${l.sets.filter((s) => s.ok).map((s) => (+s.lb ? `${esc(s.lb)} ${S.unit} × ` : '') + esc(s.val || '✓')).join(' · ')}</span>
+        ${l.note ? `<span class="hnote">“${esc(l.note)}”</span>` : ''}</div>`).join('')}</div>
+    </details>`;
+  }
+  return html + '</div>';
+}
+
+// Workouts per week, last 8 weeks. One series: no legend; value on tap/hover/focus; labels on this week only.
+function chartHTML(workouts, monday, thisMon) {
+  const weeks = Array.from({ length: 8 }, (_, i) => thisMon - (7 - i) * 6048e5);
+  const counts = weeks.map((wk) => workouts.filter((w) => monday(w.date) === wk).length);
+  const max = Math.max(4, ...counts), label = (wk) => new Date(wk).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  const avg = counts.reduce((a, b) => a + b, 0) / counts.length;
+  return `<section class="chart" aria-labelledby="ch-t">
+    <div class="row"><h2 class="label" id="ch-t">Workouts per week</h2><span class="readout" id="readout" aria-live="polite">${counts[7]} this week</span></div>
+    <div class="plot" style="--max:${max}">
+      <div class="avg" style="bottom:${(avg / max) * 100}%"><span>avg ${avg.toFixed(1)}</span></div>
+      ${counts.map((c, i) => `<button class="col ${i === 7 ? 'cur' : ''}" data-act="bar" data-txt="${c} workout${c === 1 ? '' : 's'} · week of ${label(weeks[i])}" aria-label="Week of ${label(weeks[i])}: ${c} workouts">
+        <i style="height:${(c / max) * 100}%"></i></button>`).join('')}
+    </div>
+    <div class="xaxis">${weeks.map((wk, i) => `<span>${i === 7 ? 'Now' : i % 2 ? '' : label(wk)}</span>`).join('')}</div>
+  </section>`;
+}
+
+const allPrograms = (name) => all().find((x) => x.name === name);
+
+function profileView() {
+  return `<header class="home-head pad"><h1 class="h1">Profile</h1></header><div class="pad">
+    <h2 class="label">Weight unit</h2>
+    <div class="seg">${['lb', 'kg'].map((u) => `<button data-act="unit" data-u="${u}" class="${S.unit === u ? 'on' : ''}">${u === 'lb' ? 'Pounds' : 'Kilograms'}</button>`).join('')}</div>
+    <h2 class="label">Your data</h2>
+    <p class="muted">Everything is saved on this device only. Export a backup to keep it safe or move it to another phone.</p>
+    <button class="btn primary" data-act="export">Export backup</button>
+    <p class="muted small center">${S.lastExport ? `Last backup: ${new Date(S.lastExport + 'T12:00').toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })} (${daysSince(S.lastExport) === 0 ? 'today' : daysSince(S.lastExport) === 1 ? 'yesterday' : daysSince(S.lastExport) + ' days ago'})` : 'No backup yet'}</p>
+    <h2 class="label">Backup reminder</h2>
+    <div class="seg">${[[7, 'Weekly'], [14, 'Every 2 wks'], [30, 'Monthly'], [0, 'Off']].map(([d, t]) => `<button data-act="every" data-d="${d}" class="${(S.backupEvery ?? 14) === d ? 'on' : ''}" aria-pressed="${(S.backupEvery ?? 14) === d}">${t}</button>`).join('')}</div>
+    <p class="muted small">A reminder card shows on the Train screen when a backup is due.</p>
+    <h2 class="label">More</h2>
+    <label class="btn">Import backup<input type="file" accept="application/json" data-act="import" hidden></label>
+    <button class="btn danger" data-act="wipe">Erase all data</button>
+    <h2 class="label">Install</h2>
+    <p class="muted">iPhone: Safari → Share → Add to Home Screen. Android: Chrome menu → Install app.</p>
+  </div>`;
+}
+
+// ---------- render ----------
+// Only a real page change moves the scroll position; refreshing the same page keeps it.
+let lastHash = null;
+function render() {
+  const [, route, id, d] = location.hash.split('/'), moved = location.hash !== lastHash, y = scrollY;
+  lastHash = location.hash;
+  const tab = route === 'history' ? 'history' : route === 'profile' ? 'profile' : 'train';
+  app.innerHTML = route === 'p' ? programView(id, d) : tab === 'history' ? historyView() : tab === 'profile' ? profileView() : trainView();
+  document.querySelectorAll('.tabbar a').forEach((a) => { a.classList.toggle('on', a.dataset.tab === tab); a.toggleAttribute('aria-current', a.dataset.tab === tab); });
+  if (!moved) scrollTo(0, y);
+  else if (route === 'p' && d !== undefined) document.getElementById(`day-${d}`)?.scrollIntoView();
+  else scrollTo(0, 0);
+  if (searching) { const q = document.getElementById('q'); q.focus(); q.setSelectionRange(q.value.length, q.value.length); }
+}
+const rerender = () => { const y = scrollY; render(); scrollTo(0, y); };
+let editNext = false;
+addEventListener('hashchange', () => { editing = editNext; editNext = false; render(); });
+
+// ---------- exercise sheet ----------
+let timer = null;
+function openSheet(html) {
+  sheet.innerHTML = `<div class="backdrop" data-act="close"></div><div class="panel">
+    <div class="sheet-top"><div class="grab"></div><button class="x" data-act="close" aria-label="Close">${ic('x', 18)}</button></div>${html}</div>`;
+  sheet.hidden = false;
+}
+
+// Swipe the sheet down to close it (when its content is scrolled to the top).
+let drag = null;
+sheet.addEventListener('touchstart', (e) => {
+  const panel = e.target.closest('.panel');
+  if (panel && panel.scrollTop <= 0) drag = { y: e.touches[0].clientY, dy: 0, panel };
+}, { passive: true });
+sheet.addEventListener('touchmove', (e) => {
+  if (!drag) return;
+  drag.dy = Math.max(0, e.touches[0].clientY - drag.y);
+  drag.panel.style.transition = 'none';
+  drag.panel.style.transform = `translateY(${drag.dy}px)`;
+}, { passive: true });
+sheet.addEventListener('touchend', () => {
+  if (!drag) return;
+  const { panel, dy } = drag;
+  drag = null;
+  panel.style.transition = 'transform .2s ease-out';
+  if (dy > 100) { panel.style.transform = 'translateY(100%)'; setTimeout(closeSheet, 180); } else panel.style.transform = '';
+});
+function closeSheet() { clearInterval(timer?.id); timer = null; sheet.hidden = true; sheet.innerHTML = ''; rerender(); }
+
+function exLog(si, di, bi, ei) {
+  const p = get(ctx.pid), b = p.weeks[ctx.v][di].blocks[bi], e = b.ex[ei], kd = kind(e.target);
+  const k = `${bkey(ctx.pid, ctx.wk, ctx.v, si, bi)}|${ei}`;
+  return S.logs[k] ||= {
+    date: today(), prog: p.name, day: `Day ${si + 1}`, name: e.name, note: '',
+    sets: Array.from({ length: Math.max(1, parseInt(b.sets) || 1) }, () => ({ lb: '', val: kd === 'time' ? fmt(secs(e.target)) : defReps(e.target), ok: false })),
+  };
+}
+
+function openEx(si, di, bi, ei) {
+  const day = get(ctx.pid).weeks[ctx.v][di], e = day.blocks[bi].ex[ei], kd = kind(e.target), log = exLog(si, di, bi, ei);
+  const wd = sessions(get(ctx.pid), ctx.v)[si]?.wd;
+  // Next exercise in this day: next one in the superset, else first of the next block.
+  const nx = ei + 1 < day.blocks[bi].ex.length ? [bi, ei + 1] : bi + 1 < day.blocks.length ? [bi + 1, 0] : null;
+  const pos = day.blocks.slice(0, bi).reduce((n, b) => n + b.ex.length, 0) + ei + 1, count = day.blocks.reduce((n, b) => n + b.ex.length, 0);
+  ctx.ex = { si, di, bi, ei };
+  openSheet(`
+    <div class="eyebrow">Day ${si + 1}${wd ? ` · ${FULL_DAYS[DAYS.indexOf(wd)]}` : ''} · Exercise ${pos} of ${count}</div>
+    <h2 class="sheet-title">${esc(e.name)}</h2>
+    <div class="target">${esc(e.target)}${day.blocks[bi].ex.length > 1 ? ' · <span class="tag">Superset</span>' : ''}</div>
+    ${kd === 'time' ? `<div class="timer"><button class="play big" data-act="timer" aria-label="Start timer">${ic('play', 28)}</button><button id="clock" data-act="treset" aria-label="Reset timer when paused">${fmt(secs(e.target))}</button></div>` : ''}
+    <div class="sets">
+      <div class="sh"><span>Set</span><span>${S.unit === 'lb' ? 'Pounds' : 'Kilograms'}</span><span>${kd === 'time' ? 'Time' : 'Reps'}</span><span class="c">Done</span></div>
+      ${log.sets.map((s, i) => `<div class="sr ${s.ok ? 'ok' : ''}">
+        <span class="sn">${i + 1}</span>
+        <input inputmode="decimal" placeholder="0" aria-label="Set ${i + 1} weight" data-i="${i}" data-f="lb" value="${esc(s.lb)}">
+        <input inputmode="${kd === 'time' ? 'text' : 'numeric'}" placeholder="${kd === 'time' ? '0:00' : '0'}" aria-label="Set ${i + 1} ${kd === 'time' ? 'time' : 'reps'}" data-i="${i}" data-f="val" value="${esc(s.val)}">
+        <button class="dot ${s.ok ? 'on' : ''}" data-act="setok" data-i="${i}" aria-label="Set ${i + 1} done" aria-pressed="${s.ok}">${ic('check', 24)}</button></div>`).join('')}
+    </div>
+    <button class="link" data-act="addset">${ic('plus', 18)} Add set</button>
+    <label class="note"><span>Note</span><input id="note" placeholder="How did it feel?" value="${esc(log.note)}"></label>
+    ${nx ? `<button class="btn primary next" data-act="next" data-b="${nx[0]}" data-e="${nx[1]}"><span><small>Next</small>${esc(day.blocks[nx[0]].ex[nx[1]].name)}</span>${ic('right', 22)}</button>`
+      : `<button class="btn primary next" data-act="close"><span><small>Last exercise</small>Finish day</span>${ic('check', 22)}</button>`}`);
+}
+
+// Block circle follows the sets: all exercises' sets ticked -> block done.
+function syncBlock() {
+  const { si, di, bi } = ctx.ex, b = get(ctx.pid).weeks[ctx.v][di].blocks[bi];
+  S.done[bkey(ctx.pid, ctx.wk, ctx.v, si, bi)] = b.ex.every((_, ei) => exLog(si, di, bi, ei).sets.every((s) => s.ok));
+}
+
+function beep() {
+  navigator.vibrate?.([300, 100, 300]);
+  try {
+    const a = timer.audio, o = a.createOscillator(), g = a.createGain();
+    o.connect(g); g.connect(a.destination); o.frequency.value = 880; g.gain.value = 0.2;
+    o.start(); o.stop(a.currentTime + 0.6);
+  } catch { /* no audio */ }
+}
+
+function toggleTimer() {
+  const { si, di, bi, ei } = ctx.ex, e = get(ctx.pid).weeks[ctx.v][di].blocks[bi].ex[ei], full = secs(e.target);
+  const btn = sheet.querySelector('[data-act=timer]'), clock = document.getElementById('clock');
+  timer ||= { left: full, id: null, audio: new (window.AudioContext || window.webkitAudioContext)() };
+  if (timer.id) { clearInterval(timer.id); timer.id = null; btn.innerHTML = ic('play', 28); btn.ariaLabel = 'Start timer'; return; }
+  btn.innerHTML = ic('pause', 28); btn.ariaLabel = 'Pause timer';
+  timer.id = setInterval(() => {
+    clock.textContent = fmt(--timer.left);
+    if (timer.left > 0) return;
+    clearInterval(timer.id); timer.id = null; timer.left = full; btn.innerHTML = ic('play', 28); clock.textContent = fmt(full);
+    beep();
+    const log = exLog(si, di, bi, ei), next = log.sets.find((s) => !s.ok);
+    if (next) { next.ok = true; log.date = S.last = today(); syncBlock(); save(); openEx(si, di, bi, ei); }
+  }, 1000);
+}
+
+// ---------- edit forms ----------
+function exForm(di, bi, ei) {
+  const b = bi === undefined ? null : get(ctx.pid).weeks[ctx.v][di].blocks[bi], e = b ? b.ex[ei] : { name: '', target: '' };
+  const canSuperset = !b && get(ctx.pid).weeks[ctx.v][di].blocks.length;
+  openSheet(`<h2>${b ? 'Edit exercise' : 'Add exercise'}</h2>
+    <form class="form" data-d="${di}" data-b="${bi ?? ''}" data-e="${ei ?? ''}">
+      <label>Name<input name="name" required value="${esc(e.name)}" placeholder="e.g. Tibialis Raise"></label>
+      <label>Target<input name="target" required value="${esc(e.target)}" placeholder="e.g. 20 Reps, 30 Secs Per Side"></label>
+      <label>Sets<input name="sets" required value="${esc(b ? b.sets : '2')}" placeholder="e.g. 3 or 1-2"></label>
+      ${canSuperset ? '<label class="check"><input type="checkbox" name="ss"> Superset with the exercise above</label>' : ''}
+      <p class="muted">Put "Secs" or "Min" in the target (and no "Reps") to get a timer.</p>
+      <button class="btn primary">Save</button>
+    </form>`);
+}
+
+function saveExForm(f) {
+  const weeks = editableWeeks(get(ctx.pid)), day = weeks[ctx.v][f.dataset.d], val = (n) => f.elements[n].value.trim();
+  const e = { name: val('name'), target: val('target') };
+  if (f.dataset.b !== '') {
+    const b = day.blocks[f.dataset.b];
+    b.ex[f.dataset.e] = e; b.sets = val('sets');
+  } else if (f.elements.ss?.checked) {
+    day.blocks.at(-1).ex.push(e);
+  } else {
+    day.blocks.push({ sets: val('sets'), ex: [e] });
+  }
+  save(); closeSheet();
+}
+
+// Remove from Up next. Week progress is kept, so Start (or Undo) picks up where you left off.
+const toastEl = document.getElementById('toast');
+let toastTimer;
+function unpin(id) {
+  (S.paused ||= {})[id] = S.act[id]; delete S.act[id];
+  toastEl.dataset.id = id;
+  toastEl.innerHTML = `<span>Removed ${esc(get(id).name)}</span><button data-act="undo">Undo</button>`;
+  toastEl.hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => { toastEl.hidden = true; }, 5000);
+}
+
+// Small confirm pop-up (styled like the app instead of the browser's own dialog).
+const modal = document.getElementById('modal');
+function ask({ title, body, ok, danger }) {
+  return new Promise((resolve) => {
+    const last = document.activeElement;
+    modal.innerHTML = `<div class="backdrop" data-r="0"></div>
+      <div class="dialog" role="alertdialog" aria-modal="true" aria-labelledby="dlg-t" aria-describedby="dlg-b">
+        <h2 id="dlg-t">${esc(title)}</h2><p id="dlg-b">${esc(body)}</p>
+        <div class="dlg-btns"><button class="btn" data-r="0">Cancel</button><button class="btn ${danger ? 'warn' : 'primary'}" data-r="1">${esc(ok)}</button></div>
+      </div>`;
+    modal.hidden = false;
+    modal.querySelector('[data-r="0"].btn').focus();
+    const done = (v) => { modal.hidden = true; modal.innerHTML = ''; modal.onclick = modal.onkeydown = null; last?.focus?.(); resolve(v); };
+    modal.onclick = (e) => { const b = e.target.closest('[data-r]'); if (b) done(b.dataset.r === '1'); };
+    modal.onkeydown = (e) => { if (e.key === 'Escape') done(false); };
+  });
+}
+async function askUnpin(p) {
+  const w = weekNo(p.id);
+  if (!await ask({ title: `Remove ${p.name}?`, body: `It will leave Up next and stop tracking weeks. You're on week ${w}: your progress and logged sets are kept, and tapping Start on this program later picks up at week ${w}.`, ok: 'Remove', danger: true })) return;
+  unpin(p.id); save(); rerender();
+}
+
+// ---------- events ----------
+const actions = {
+  search: () => { searching = !searching; query = ''; render(); },
+  newprog: () => {
+    const name = prompt('Program name');
+    if (!name) return;
+    const id = 'my-' + Date.now();
+    S.mine.push({ id, name, group: null, category: 'My Programs', color: '#6d5df5', desc: '', weeks: { A: [] } });
+    save(); editNext = true; location.hash = `#/p/${id}`;
+  },
+  start: () => {
+    const p = get(ctx.pid);
+    if (S.act[p.id]) {
+      return askUnpin(p);
+    } else {
+      S.act[p.id] = (S.paused ||= {})[p.id] || { start: mondayOf(new Date()).toISOString(), shift: 0 };
+      delete S.paused[p.id];
+    }
+    save(); render();
+  },
+  unpin: (el) => askUnpin(get(el.dataset.id)),
+  undo: () => { const id = toastEl.dataset.id; S.act[id] = S.paused[id]; delete S.paused[id]; toastEl.hidden = true; save(); render(); },
+  wk: (el) => {
+    const k = `${ctx.pid}|${el.dataset.n}`, order = [undefined, 'done', 'miss'];
+    S.marks[k] = order[(order.indexOf(S.marks[k]) + 1) % 3];
+    if (!S.marks[k]) delete S.marks[k];
+    save(); rerender();
+  },
+  setweek: () => {
+    const cur = weekNo(ctx.pid), n = parseInt(prompt('Which week are you on?', cur));
+    if (n > 0) { S.act[ctx.pid].shift += n - cur; save(); rerender(); }
+  },
+  tick: (el) => { S.done[el.dataset.k] = !S.done[el.dataset.k]; if (S.done[el.dataset.k]) S.last = today(); save(); rerender(); },
+  open: (el) => !editing && openEx(+el.dataset.s, +el.dataset.d, +el.dataset.b, +el.dataset.e),
+  edit: () => { editing = !editing; rerender(); },
+  addex: (el) => exForm(+el.dataset.d),
+  editex: (el) => exForm(+el.dataset.d, +el.dataset.b, +el.dataset.e),
+  delex: (el) => {
+    const day = editableWeeks(get(ctx.pid))[ctx.v][el.dataset.d], b = day.blocks[el.dataset.b];
+    if (!confirm(`Remove ${b.ex[el.dataset.e].name}?`)) return;
+    b.ex.splice(el.dataset.e, 1);
+    if (!b.ex.length) day.blocks.splice(el.dataset.b, 1);
+    save(); rerender();
+  },
+  addday: () => {
+    const title = prompt('Day name. Add ": Mon" (or ": Mon, Wed, Fri") to pin it to weekdays.', 'Workout');
+    if (!title) return;
+    const m = title.match(WD_RE), weeks = editableWeeks(get(ctx.pid));
+    (weeks[ctx.v] ||= []).push({ title, wd: m ? m[1].split(/,\s*/) : [], blocks: [] });
+    save(); rerender();
+  },
+  delday: (el) => {
+    const days = editableWeeks(get(ctx.pid))[ctx.v];
+    if (confirm(`Delete ${days[el.dataset.d].title}?`)) { days.splice(el.dataset.d, 1); save(); rerender(); }
+  },
+  delprog: () => {
+    if (!confirm('Delete this program?')) return;
+    S.mine = S.mine.filter((p) => p.id !== ctx.pid);
+    delete S.act[ctx.pid];
+    save(); location.hash = '#/';
+  },
+  resetprog: () => { if (confirm('Undo all your edits to this program?')) { delete S.custom[ctx.pid]; save(); rerender(); } },
+  close: closeSheet,
+  next: (el) => { clearInterval(timer?.id); timer = null; openEx(ctx.ex.si, ctx.ex.di, +el.dataset.b, +el.dataset.e); sheet.querySelector('.panel').scrollTop = 0; },
+  bar: (el) => { document.getElementById('readout').textContent = el.dataset.txt; },
+  sample: () => { showSample = !showSample; render(); },
+  catpick: (el) => { S.cat = el.dataset.c; save(); render(); },
+  timer: toggleTimer,
+  treset: () => { if (timer && !timer.id) { timer = null; const { si, di, bi, ei } = ctx.ex; openEx(si, di, bi, ei); } },
+  setok: (el) => {
+    const { si, di, bi, ei } = ctx.ex, log = exLog(si, di, bi, ei), s = log.sets[el.dataset.i];
+    s.ok = !s.ok; log.date = today(); if (s.ok) S.last = today(); syncBlock(); save();
+    el.classList.toggle('on', s.ok); el.ariaPressed = s.ok; el.parentElement.classList.toggle('ok', s.ok);
+  },
+  addset: () => {
+    const { si, di, bi, ei } = ctx.ex, log = exLog(si, di, bi, ei);
+    log.sets.push({ ...log.sets.at(-1), ok: false }); syncBlock(); save(); openEx(si, di, bi, ei);
+  },
+  unit: (el) => { S.unit = el.dataset.u; save(); render(); },
+  // iPhone: opens the share sheet (Save to Files, AirDrop, email...). Elsewhere: downloads the file.
+  export: async () => {
+    const name = `workout-backup-${today()}.json`, file = new File([JSON.stringify(S)], name, { type: 'application/json' });
+    if (navigator.canShare?.({ files: [file] })) {
+      try { await navigator.share({ files: [file], title: 'Workout backup' }); } catch { return; } // cancelled
+    } else {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(file); a.download = name; a.click();
+    }
+    S.lastExport = today(); delete S.snooze; save(); rerender();
+  },
+  snooze: () => { const d = new Date(); d.setDate(d.getDate() + 2); S.snooze = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; save(); rerender(); },
+  every: (el) => { S.backupEvery = +el.dataset.d; save(); rerender(); },
+  wipe: () => { if (confirm('Erase all program edits, logs and progress on this device?')) { localStorage.removeItem('wt'); location.reload(); } },
+};
+
+for (const root of [app, sheet, toastEl]) {
+  root.addEventListener('click', (ev) => {
+    const el = ev.target.closest('[data-act]');
+    if (!el || el.tagName === 'SELECT' || el.type === 'file') return;
+    ev.preventDefault();
+    actions[el.dataset.act]?.(el);
+  });
+}
+// Remember which day dropdowns are open across re-renders.
+app.addEventListener('toggle', (ev) => { if (ev.target.dataset?.k) openState[ev.target.dataset.k] = ev.target.open; }, true);
+app.addEventListener('change', async (ev) => {
+  const el = ev.target;
+  if (el.dataset.act === 'cat') { S.cat = el.value; save(); render(); }
+  if (el.dataset.act === 'import' && el.files[0]) {
+    try { localStorage.setItem('wt', JSON.stringify(JSON.parse(await el.files[0].text()))); location.reload(); }
+    catch { alert('That file is not a valid backup.'); }
+  }
+});
+app.addEventListener('input', (ev) => { if (ev.target.id === 'q') { query = ev.target.value; render(); } });
+sheet.addEventListener('input', (ev) => {
+  const el = ev.target, { si, di, bi, ei } = ctx.ex, log = exLog(si, di, bi, ei);
+  if (el.id === 'note') log.note = el.value;
+  else if (el.dataset.f) log.sets[el.dataset.i][el.dataset.f] = el.value;
+  save();
+});
+sheet.addEventListener('submit', (ev) => { ev.preventDefault(); saveExForm(ev.target); });
+
+save();
+render();
+if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js');
+// Keyboard: Enter/Space opens exercise rows (role="button").
+app.addEventListener('keydown', (ev) => {
+  if ((ev.key === 'Enter' || ev.key === ' ') && ev.target.matches('.ex[data-act]')) { ev.preventDefault(); ev.target.click(); }
+});
+// Chart: hovering a column shows its value too (tap/focus already do).
+app.addEventListener('pointerover', (ev) => { const c = ev.target.closest('.col'); if (c) actions.bar(c); });
