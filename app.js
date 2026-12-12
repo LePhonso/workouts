@@ -504,6 +504,7 @@ function openEx(si, di, bi, ei) {
     ${day.blocks[bi].ex.length > 1 ? `<p class="muted small last">Superset: do one set of each exercise in this group, then repeat.</p>` : ''}
     ${prevTxt ? `<p class="muted small last">${esc(prevTxt)}</p>` : ''}
     ${kd === 'time' ? `<div class="timer"><button class="play big" data-act="timer" aria-label="Start timer">${ic('play', 28)}</button><button id="clock" data-act="treset" aria-label="Reset timer when paused">${fmt(secs(e.target))}</button>
+      <input type="range" id="scrub" class="scrub" min="0" max="${secs(e.target)}" step="1" value="0" aria-label="Timer position" aria-valuetext="${fmt(secs(e.target))} left">
       ${perSide ? '<span class="side muted small" id="side" aria-live="polite">Side 1 of 2 · switches automatically</span>' : ''}</div>` : ''}
     <div class="sets ${showLb ? '' : 'nolb'}">
       <div class="sh"><span>Set</span>${showLb ? `<span>${S.unit === 'lb' ? 'Pounds' : 'Kilograms'}</span>` : ''}<span>${kd === 'time' ? 'Time' : 'Reps'}</span><span class="c">Done</span></div>
@@ -574,11 +575,31 @@ async function keepAwake(on) {
 }
 function stopTimer() { if (!timer) return; clearInterval(timer.id); keepAwake(false); timer = null; }
 
+const newTimer = (full) => (timer ||= { left: full, side: 1, id: null, audio: new (window.AudioContext || window.webkitAudioContext)() });
+// Slider under the clock: shows time gone by; drag it back or forward to change the time left, running or paused.
+let scrubbing = false;
+function showTime(left, full) {
+  const c = document.getElementById('clock'), r = document.getElementById('scrub');
+  if (c) c.textContent = fmt(left);
+  if (r && !scrubbing) { r.value = full - left; r.style.setProperty('--p', `${((full - left) / full) * 100}%`); r.setAttribute('aria-valuetext', `${fmt(left)} left`); }
+}
+function scrubTo(el) {
+  const full = +el.max, left = full - +el.value;
+  newTimer(full).left = left;
+  if (timer.id) timer.end = Date.now() + left * 1000;
+  document.getElementById('clock').textContent = fmt(left);
+  el.style.setProperty('--p', `${(+el.value / full) * 100}%`);
+  el.setAttribute('aria-valuetext', `${fmt(left)} left`);
+}
+sheet.addEventListener('pointerdown', (e) => { if (e.target.id === 'scrub') scrubbing = true; });
+addEventListener('pointerup', () => { scrubbing = false; });
+addEventListener('pointercancel', () => { scrubbing = false; });
+
 function toggleTimer() {
   const { si, di, bi, ei } = ctx.ex, e = get(ctx.pid).weeks[ctx.v][di].blocks[bi].ex[ei], full = secs(e.target);
   const perSide = /per side/i.test(e.target);
   const btn = sheet.querySelector('[data-act=timer]'), clock = document.getElementById('clock'), side = document.getElementById('side');
-  timer ||= { left: full, side: 1, id: null, audio: new (window.AudioContext || window.webkitAudioContext)() };
+  newTimer(full);
   if (timer.id) {
     clearInterval(timer.id); timer.id = null; timer.left = Math.max(0, Math.ceil((timer.end - Date.now()) / 1000));
     keepAwake(false); btn.innerHTML = ic('play', 28); btn.ariaLabel = 'Start timer'; return;
@@ -588,11 +609,11 @@ function toggleTimer() {
   keepAwake(true);
   const tick = () => {
     const left = Math.max(0, Math.ceil((timer.end - Date.now()) / 1000));
-    clock.textContent = fmt(left);
+    showTime(left, full);
     if (left > 0) return;
     beep();
     if (perSide && timer.side === 1) { // first side done: switch and keep going
-      timer.side = 2; timer.end = Date.now() + full * 1000;
+      timer.side = 2; timer.end = Date.now() + full * 1000; showTime(full, full);
       if (side) side.textContent = 'Side 2 of 2 · switch sides';
       return;
     }
@@ -825,6 +846,7 @@ app.addEventListener('input', (ev) => { if (ev.target.id === 'q') { query = ev.t
 sheet.addEventListener('input', (ev) => {
   const el = ev.target;
   if (!ctx?.ex || el.closest('form')) return; // edit forms save on submit
+  if (el.id === 'scrub') return scrubTo(el);
   const { si, di, bi, ei } = ctx.ex, log = exLog(si, di, bi, ei);
   if (el.id === 'note') log.note = el.value;
   else if (el.dataset.f) log.sets[el.dataset.i][el.dataset.f] = el.value;
