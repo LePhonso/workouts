@@ -414,7 +414,6 @@ let editNext = false;
 addEventListener('hashchange', () => { editing = editNext; editNext = false; render(); });
 
 // ---------- exercise sheet ----------
-let timer = null;
 let sheetFrom = null; // what had focus before the sheet opened, to return to it
 function openSheet(html) {
   if (sheet.hidden) { const a = document.activeElement; sheetFrom = a?.dataset?.act ? { act: a.dataset.act, s: a.dataset.s, d: a.dataset.d, b: a.dataset.b, e: a.dataset.e } : null; }
@@ -445,7 +444,7 @@ sheet.addEventListener('touchend', () => {
   if (dy > 100) { panel.style.transform = 'translateY(100%)'; setTimeout(closeSheet, 180); } else panel.style.transform = '';
 });
 function closeSheet() {
-  stopTimer(); formSave = null; sheet.hidden = true; sheet.innerHTML = ''; rerender();
+  if (timer && !timer.started) stopTimer(); formSave = null; sheet.hidden = true; sheet.innerHTML = ''; rerender();
   const f = sheetFrom; sheetFrom = null;
   if (f) document.querySelector(`[data-act="${f.act}"]${['s', 'd', 'b', 'e'].filter((k) => f[k] !== undefined).map((k) => `[data-${k}="${f[k]}"]`).join('')}`)?.focus({ preventScroll: true });
 }
@@ -502,9 +501,7 @@ function openEx(si, di, bi, ei) {
     <div class="target">${esc(e.target)}${day.blocks[bi].ex.length > 1 ? ' · <span class="tag">Superset</span>' : ''}</div>
     ${day.blocks[bi].ex.length > 1 ? `<p class="muted small last">Superset: do one set of each exercise in this group, then repeat.</p>` : ''}
     ${prevTxt ? `<p class="muted small last">${esc(prevTxt)}</p>` : ''}
-    ${kd === 'time' ? `<div class="timer"><button class="play big" data-act="timer" aria-label="Start timer">${ic('play', 28)}</button><button id="clock" data-act="treset" aria-label="Reset timer when paused">${fmt(secs(e.target))}</button>
-      <input type="range" id="scrub" class="scrub" min="0" max="${secs(e.target)}" step="1" value="0" aria-label="Timer position" aria-valuetext="${fmt(secs(e.target))} left">
-      ${perSide ? '<span class="side muted small" id="side" aria-live="polite">Side 1 of 2 · switches automatically</span>' : ''}</div>` : ''}
+    ${kd === 'time' ? timerHTML(e, perSide) : ''}
     <div class="sets ${showLb ? '' : 'nolb'}">
       <div class="sh"><span>Set</span>${showLb ? `<span>${S.unit === 'lb' ? 'Pounds' : 'Kilograms'}</span>` : ''}<span>${kd === 'time' ? 'Time' : 'Reps'}</span><span class="c">Done</span></div>
       ${log.sets.map((s, i) => `<div class="sr ${s.ok ? 'ok' : ''}">
@@ -555,16 +552,45 @@ function syncBlock() {
   S.done[bkey(ctx.pid, ctx.wk, ctx.v, si, bi)] = b.ex.every((_, ei) => exLog(si, di, bi, ei).sets.every((s) => s.ok));
 }
 
-function beep() {
-  navigator.vibrate?.([300, 100, 300]);
-  try {
-    const a = timer.audio, o = a.createOscillator(), g = a.createGain();
-    o.connect(g); g.connect(a.destination); o.frequency.value = 880; g.gain.value = 0.2;
-    o.start(); o.stop(a.currentTime + 0.6);
-  } catch { /* no audio */ }
+// ---------- timer ----------
+// One timer at a time. It keeps running when the sheet closes or you change page; the bar above the tabs shows it.
+// Keeps time from the clock (not by counting ticks), so it stays right if the phone sleeps or the app is in the background.
+let timer = null, audio = null, scrubbing = null;
+const tbar = document.getElementById('tbar');
+const exId = () => ctx?.ex ? [ctx.pid, ctx.wk, ctx.v, ctx.ex.si, ctx.ex.di, ctx.ex.bi, ctx.ex.ei].join('|') : null;
+const timeLeft = () => timer.id ? Math.max(0, Math.ceil((timer.end - Date.now()) / 1000)) : timer.left;
+const sheetOwns = () => !!timer && !sheet.hidden && timer.key === exId();
+
+function timerHTML(e, perSide) {
+  const full = secs(e.target), own = timer?.key === exId(), left = own ? timeLeft() : full, run = own && timer.id, side = own ? timer.side : 1;
+  return `<div class="timer"><button class="play big" data-act="timer" aria-label="${run ? 'Pause' : 'Start'} timer">${ic(run ? 'pause' : 'play', 28)}</button><button id="clock" data-act="treset" aria-label="Reset timer when paused">${fmt(left)}</button>
+      <input type="range" id="scrub" class="scrub" min="0" max="${full}" step="1" value="${full - left}" style="--p:${((full - left) / full) * 100}%" aria-label="Timer position" aria-valuetext="${fmt(left)} left">
+      ${perSide ? `<span class="side muted small" id="side" aria-live="polite">${side === 1 ? 'Side 1 of 2 · switches automatically' : 'Side 2 of 2 · switch sides'}</span>` : ''}</div>`;
 }
 
-// Keeps time from the clock (not by counting ticks), so it stays right if the phone sleeps or the app is in the background.
+// iPhone only lets sound start from a tap, so the audio is unlocked when you press play.
+function unlockAudio() {
+  try {
+    if (navigator.audioSession) navigator.audioSession.type = 'transient'; // a short alert: plays with the silent switch on, dips music instead of stopping it
+    audio ||= new (window.AudioContext || window.webkitAudioContext)();
+    audio.resume().then(() => audio.suspend());
+  } catch { /* no audio */ }
+}
+// Soft two-note bell: quick fade in, long fade out.
+function chime(times = 2) {
+  navigator.vibrate?.([200, 100, 200]);
+  if (!audio) return;
+  audio.resume().then(() => {
+    for (let r = 0; r < times; r++) [659.25, 880].forEach((f, i) => {
+      const t = audio.currentTime + 0.05 + r * 1.1 + i * 0.22, o = audio.createOscillator(), g = audio.createGain();
+      o.type = 'sine'; o.frequency.value = f; o.connect(g); g.connect(audio.destination);
+      g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.2, t + 0.02); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.9);
+      o.start(t); o.stop(t + 0.95);
+    });
+    setTimeout(() => audio.suspend(), times * 1100 + 500);
+  }).catch(() => {});
+}
+
 // While it runs, the screen is kept awake where the browser allows it.
 async function keepAwake(on) {
   try {
@@ -572,63 +598,96 @@ async function keepAwake(on) {
     if (!on && timer?.lock) { timer.lock.release(); timer.lock = null; }
   } catch { /* not supported or refused: the clock-based timer still catches up */ }
 }
-function stopTimer() { if (!timer) return; clearInterval(timer.id); keepAwake(false); timer = null; }
+function stopTimer() { if (!timer) return; clearInterval(timer.id); keepAwake(false); timer = null; drawBar(); }
 
-const newTimer = (full) => (timer ||= { left: full, side: 1, id: null, audio: new (window.AudioContext || window.webkitAudioContext)() });
-// Slider under the clock: shows time gone by; drag it back or forward to change the time left, running or paused.
-let scrubbing = false;
-function showTime(left, full) {
-  const c = document.getElementById('clock'), r = document.getElementById('scrub');
-  if (c) c.textContent = fmt(left);
-  if (r && !scrubbing) { r.value = full - left; r.style.setProperty('--p', `${((full - left) / full) * 100}%`); r.setAttribute('aria-valuetext', `${fmt(left)} left`); }
-}
-function scrubTo(el) {
-  const full = +el.max, left = full - +el.value;
-  newTimer(full).left = left;
-  if (timer.id) timer.end = Date.now() + left * 1000;
-  document.getElementById('clock').textContent = fmt(left);
-  el.style.setProperty('--p', `${(+el.value / full) * 100}%`);
-  el.setAttribute('aria-valuetext', `${fmt(left)} left`);
-}
-sheet.addEventListener('pointerdown', (e) => { if (e.target.id === 'scrub') scrubbing = true; });
-addEventListener('pointerup', () => { scrubbing = false; });
-addEventListener('pointercancel', () => { scrubbing = false; });
-
-function toggleTimer() {
+// The timer for the exercise open in the sheet (replaces another exercise's timer).
+function newTimer() {
+  if (timer && timer.key === exId()) return timer;
+  stopTimer();
   const { si, di, bi, ei } = ctx.ex, e = get(ctx.pid).weeks[ctx.v][di].blocks[bi].ex[ei], full = secs(e.target);
-  const perSide = /per side/i.test(e.target);
-  const btn = sheet.querySelector('[data-act=timer]'), clock = document.getElementById('clock'), side = document.getElementById('side');
-  newTimer(full);
-  if (timer.id) {
-    clearInterval(timer.id); timer.id = null; timer.left = Math.max(0, Math.ceil((timer.end - Date.now()) / 1000));
-    keepAwake(false); btn.innerHTML = ic('play', 28); btn.ariaLabel = 'Start timer'; return;
-  }
-  btn.innerHTML = ic('pause', 28); btn.ariaLabel = 'Pause timer';
-  timer.end = Date.now() + timer.left * 1000;
-  keepAwake(true);
-  const tick = () => {
-    const left = Math.max(0, Math.ceil((timer.end - Date.now()) / 1000));
-    showTime(left, full);
-    if (left > 0) return;
-    beep();
-    if (perSide && timer.side === 1) { // first side done: switch and keep going
-      timer.side = 2; timer.end = Date.now() + full * 1000; showTime(full, full);
-      if (side) side.textContent = 'Side 2 of 2 · switch sides';
-      return;
-    }
-    stopTimer();
-    const log = exLog(si, di, bi, ei), next = log.sets.find((s) => !s.ok);
-    if (next) { next.ok = true; log.date = S.last = today(); syncBlock(); save(); }
-    openEx(si, di, bi, ei);
-  };
-  timer.id = setInterval(tick, 250);
+  return timer = { key: exId(), c: { pid: ctx.pid, wk: ctx.wk, v: ctx.v, ex: { si, di, bi, ei } }, name: e.name, full, left: full, perSide: /per side/i.test(e.target), side: 1, id: null, started: false };
 }
-// Coming back to the app: update the clock at once instead of waiting for the next tick.
+
+function drawBar() {
+  const on = !!timer?.started;
+  tbar.hidden = !on; document.body.classList.toggle('tbar-on', on);
+  if (!on) { tbar.innerHTML = ''; return; }
+  tbar.innerHTML = `<input type="range" class="scrub" id="tscrub" min="0" max="${timer.full}" step="1" aria-label="Timer position">
+    <div class="tb-row"><button class="tb-open" data-act="topen" aria-label="Open ${esc(timer.name)}"><span class="tb-time" id="tclock"></span><span class="tb-name">${esc(timer.name)}${timer.perSide ? `<small id="tside">Side ${timer.side} of 2</small>` : ''}</span></button>
+    <button class="tb-btn" data-act="timer" aria-label="${timer.id ? 'Pause' : 'Start'} timer">${ic(timer.id ? 'pause' : 'play', 26)}</button>
+    <button class="tb-btn" data-act="tclose" aria-label="Stop timer">${ic('x', 18)}</button></div>`;
+  showTime();
+}
+// Updates the clock and slider in the bar, and in the sheet when it shows the timer's exercise.
+function showTime() {
+  if (!timer) return;
+  const left = timeLeft(), done = timer.full - left, pairs = [['tclock', 'tscrub']];
+  if (sheetOwns()) pairs.push(['clock', 'scrub']);
+  for (const [c, r] of pairs.map((ids) => ids.map((id) => document.getElementById(id)))) {
+    if (c) c.textContent = fmt(left);
+    if (r && r !== scrubbing) { r.value = done; r.style.setProperty('--p', `${(done / timer.full) * 100}%`); r.setAttribute('aria-valuetext', `${fmt(left)} left`); }
+  }
+}
+// Slider: shows time gone by; drag it back or forward to change the time left, running or paused.
+function scrubTo(el) {
+  if (el.id === 'scrub') newTimer();
+  if (!timer) return;
+  const left = timer.full - +el.value;
+  timer.left = left;
+  if (timer.id) timer.end = Date.now() + left * 1000;
+  el.style.setProperty('--p', `${(+el.value / timer.full) * 100}%`);
+  showTime();
+}
+addEventListener('pointerdown', (e) => { if (e.target.classList?.contains('scrub')) scrubbing = e.target; });
+addEventListener('pointerup', () => { scrubbing = null; });
+addEventListener('pointercancel', () => { scrubbing = null; });
+
+function toggleTimer(el) {
+  unlockAudio();
+  if (sheet.contains(el)) newTimer();
+  if (!timer) return;
+  if (timer.id) {
+    timer.left = timeLeft(); clearInterval(timer.id); timer.id = null; keepAwake(false);
+  } else {
+    timer.started = true; timer.end = Date.now() + timer.left * 1000; keepAwake(true);
+    timer.id = setInterval(tick, 250);
+  }
+  drawBar();
+  const b = sheetOwns() && sheet.querySelector('[data-act=timer]');
+  if (b) { b.innerHTML = ic(timer.id ? 'pause' : 'play', 28); b.ariaLabel = `${timer.id ? 'Pause' : 'Start'} timer`; }
+}
+// Runs fn as if the timer's exercise were the one open, so its set gets ticked even after you moved on.
+function inCtx(c, fn) { const keep = ctx; ctx = { pid: c.pid, wk: c.wk, v: c.v, ex: { ...c.ex } }; try { fn(); } finally { ctx = keep; } }
+function tick() {
+  if (!timer?.id) return;
+  showTime();
+  if (timeLeft() > 0) return;
+  if (timer.perSide && timer.side === 1) { // first side done: switch and keep going
+    chime(1);
+    timer.side = 2; timer.end = Date.now() + timer.full * 1000; showTime();
+    const ts = document.getElementById('tside'), ss = sheetOwns() && document.getElementById('side');
+    if (ts) ts.textContent = 'Side 2 of 2';
+    if (ss) ss.textContent = 'Side 2 of 2 · switch sides';
+    return;
+  }
+  chime();
+  const t = timer, here = sheetOwns();
+  stopTimer();
+  try {
+    inCtx(t.c, () => {
+      const { si, di, bi, ei } = ctx.ex, log = exLog(si, di, bi, ei), next = log.sets.find((s) => !s.ok);
+      if (next) { next.ok = true; log.date = S.last = today(); syncBlock(); save(); }
+    });
+  } catch { /* the program was deleted meanwhile */ }
+  toast(`Time's up · ${t.name}`);
+  if (here) openEx(t.c.ex.si, t.c.ex.di, t.c.ex.bi, t.c.ex.ei);
+  else if (sheet.hidden) rerender();
+}
+// Coming back to the app: catch up at once instead of waiting for the next tick.
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible' || !timer?.id) return;
-  const c = document.getElementById('clock');
-  if (c) c.textContent = fmt(Math.max(0, Math.ceil((timer.end - Date.now()) / 1000)));
   if (timer.lock?.released) { timer.lock = null; keepAwake(true); } // the browser drops the lock when the app is hidden
+  tick();
 });
 
 // ---------- edit forms ----------
@@ -784,12 +843,19 @@ const actions = {
     actions.next(el);
   },
   addlb: () => { const { si, di, bi, ei } = ctx.ex; S.wt[get(ctx.pid).weeks[ctx.v][di].blocks[bi].ex[ei].name] = true; save(); openEx(si, di, bi, ei); },
-  next: (el) => { stopTimer(); openEx(ctx.ex.si, ctx.ex.di, +el.dataset.b, +el.dataset.e); sheet.querySelector('.panel').scrollTop = 0; },
+  next: (el) => { if (timer && !timer.started) stopTimer(); openEx(ctx.ex.si, ctx.ex.di, +el.dataset.b, +el.dataset.e); sheet.querySelector('.panel').scrollTop = 0; },
   bar: (el) => { document.getElementById('readout').textContent = el.dataset.txt; },
   sample: () => { showSample = !showSample; render(); },
   catpick: (el) => { S.cat = el.dataset.c; save(); render(); },
   timer: toggleTimer,
-  treset: () => { if (timer && !timer.id) { stopTimer(); const { si, di, bi, ei } = ctx.ex; openEx(si, di, bi, ei); } },
+  tclose: () => stopTimer(),
+  topen: () => {
+    const { pid, ex } = timer.c, [, route, id] = location.hash.split('/');
+    if (!get(pid)) return stopTimer();
+    if (route !== 'p' || id !== pid) { location.hash = `#/p/${pid}`; render(); }
+    openEx(ex.si, ex.di, ex.bi, ex.ei);
+  },
+  treset: () => { if (timer && !timer.id && timer.key === exId()) { stopTimer(); const { si, di, bi, ei } = ctx.ex; openEx(si, di, bi, ei); } },
   setok: (el) => {
     const { si, di, bi, ei } = ctx.ex, log = exLog(si, di, bi, ei), s = log.sets[el.dataset.i];
     s.ok = !s.ok; log.date = today(); if (s.ok) S.last = today(); syncBlock(); save();
@@ -816,7 +882,7 @@ const actions = {
   wipe: async () => { if (await ask({ title: 'Erase all data?', body: 'All program edits, logged sets and progress on this phone are deleted. Export a backup first if you might want them back.', ok: 'Erase everything', danger: true })) { localStorage.removeItem('wt'); location.reload(); } },
 };
 
-for (const root of [app, sheet, toastEl]) {
+for (const root of [app, sheet, toastEl, tbar]) {
   root.addEventListener('click', (ev) => {
     const el = ev.target.closest('[data-act]');
     if (!el || el.tagName === 'SELECT' || el.type === 'file') return;
@@ -851,6 +917,7 @@ sheet.addEventListener('input', (ev) => {
   else if (el.dataset.f) log.sets[el.dataset.i][el.dataset.f] = el.value;
   save();
 });
+tbar.addEventListener('input', (ev) => { if (ev.target.id === 'tscrub') scrubTo(ev.target); });
 sheet.addEventListener('submit', (ev) => { ev.preventDefault(); if (formSave) formSave(ev.target); else saveExForm(ev.target); });
 
 save();

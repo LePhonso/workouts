@@ -346,3 +346,21 @@ main:has(.cta-bar) { padding-bottom: calc(176px + var(--safe-b)); }
 .scrub::-moz-range-progress { height: 6px; border-radius: 3px; background: var(--accent); }
 .scrub::-webkit-slider-thumb { -webkit-appearance: none; width: 28px; height: 28px; margin-top: -11px; border-radius: 50%; background: var(--accent); border: 3px solid var(--bg); box-shadow: 0 0 0 1px var(--accent); }
 .scrub::-moz-range-thumb { width: 24px; height: 24px; border-radius: 50%; background: var(--accent); border: 3px solid var(--bg); }
+
+/* Timer bar: sits above the tabs and keeps running on every page */
+.tbar { position: fixed; left: 0; right: 0; bottom: calc(64px + var(--safe-b)); z-index: 6; background: var(--surface); border-top: 1px solid var(--line); box-shadow: 0 -8px 24px rgba(0,0,0,.35); }
+.tbar[hidden] { display: none; }
+.tbar .scrub { display: block; width: 100%; max-width: none; margin: -14px 0 0; height: 28px; }
+.tbar .scrub::-webkit-slider-runnable-track { height: 4px; border-radius: 0; }
+.tbar .scrub::-webkit-slider-thumb { width: 20px; height: 20px; margin-top: -8px; border-width: 2px; }
+.tb-row { max-width: 640px; margin: 0 auto; display: flex; align-items: center; gap: var(--s2); padding: 0 12px 6px 20px; }
+.tb-open { flex: 1; min-width: 0; display: flex; align-items: center; gap: var(--s4); min-height: 52px; text-align: left; }
+.tb-time { font: 600 30px/1 var(--display); font-variant-numeric: tabular-nums; }
+.tb-name { min-width: 0; font-weight: 700; font-size: 17px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tb-name small { display: block; font-weight: 500; font-size: 13px; color: var(--muted); }
+.tb-btn { width: 44px; height: 44px; display: grid; place-items: center; border-radius: 50%; color: var(--text); }
+.tb-btn[data-act=timer] { color: var(--accent); }
+body.tbar-on main { padding-bottom: calc(168px + var(--safe-b)); }
+body.tbar-on main:has(.cta-bar) { padding-bottom: calc(248px + var(--safe-b)); }
+body.tbar-on .cta-bar { bottom: calc(136px + var(--safe-b)); }
+body.tbar-on #toast { bottom: calc(152px + var(--safe-b)); }
