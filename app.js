@@ -419,32 +419,42 @@ function openSheet(html) {
   if (sheet.hidden) { const a = document.activeElement; sheetFrom = a?.dataset?.act ? { act: a.dataset.act, s: a.dataset.s, d: a.dataset.d, b: a.dataset.b, e: a.dataset.e } : null; }
   sheet.innerHTML = `<div class="backdrop" data-act="close"></div><div class="panel" role="dialog" aria-modal="true" aria-labelledby="sheet-h">
     <div class="sheet-top"><div class="grab"></div><button class="x" data-act="close" aria-label="Close">${ic('x', 18)}</button></div>${html}</div>`;
-  sheet.hidden = false;
+  sheet.hidden = false; document.documentElement.classList.add('sheet-open');
   sheet.querySelector('#sheet-h')?.focus({ preventScroll: true });
 }
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !sheet.hidden && modal.hidden) closeSheet(); });
 
-// Swipe the sheet down to close it (when its content is scrolled to the top).
+// Swipe the sheet down to close it: from the top bar any time, from the content when it's scrolled to the top.
+// A short quick flick is enough. The page behind never moves while the sheet is open.
 let drag = null;
 sheet.addEventListener('touchstart', (e) => {
   const panel = e.target.closest('.panel');
-  if (panel && panel.scrollTop <= 0) drag = { y: e.touches[0].clientY, dy: 0, panel };
+  if (panel && (e.target.closest('.sheet-top') || panel.scrollTop <= 0) && !e.target.closest('input[type=range]'))
+    drag = { y: e.touches[0].clientY, t: Date.now(), dy: 0, panel, top: !!e.target.closest('.sheet-top'), on: false };
 }, { passive: true });
 sheet.addEventListener('touchmove', (e) => {
+  if (!e.target.closest('.panel')) { e.preventDefault(); return; } // backdrop: don't scroll the page behind
   if (!drag) return;
-  drag.dy = Math.max(0, e.touches[0].clientY - drag.y);
-  drag.panel.style.transition = 'none';
+  const d = e.touches[0].clientY - drag.y;
+  if (!drag.on) {
+    if (d < 0 && !drag.top) { drag = null; return; } // moving up: let the content scroll
+    if (Math.abs(d) < 6) return;
+    drag.on = true; drag.panel.style.transition = 'none';
+  }
+  e.preventDefault();
+  drag.dy = Math.max(0, d);
   drag.panel.style.transform = `translateY(${drag.dy}px)`;
-}, { passive: true });
+}, { passive: false });
 sheet.addEventListener('touchend', () => {
   if (!drag) return;
-  const { panel, dy } = drag;
+  const { panel, dy, t, on } = drag, fast = dy / Math.max(1, Date.now() - t) > 0.5;
   drag = null;
+  if (!on) return;
   panel.style.transition = 'transform .2s ease-out';
-  if (dy > 100) { panel.style.transform = 'translateY(100%)'; setTimeout(closeSheet, 180); } else panel.style.transform = '';
+  if (dy > 90 || (dy > 30 && fast)) { panel.style.transform = 'translateY(100%)'; setTimeout(closeSheet, 180); } else panel.style.transform = '';
 });
 function closeSheet() {
-  if (timer && !timer.started) stopTimer(); formSave = null; sheet.hidden = true; sheet.innerHTML = ''; rerender();
+  if (timer && !timer.started) stopTimer(); formSave = null; sheet.hidden = true; document.documentElement.classList.remove('sheet-open'); sheet.innerHTML = ''; rerender();
   const f = sheetFrom; sheetFrom = null;
   if (f) document.querySelector(`[data-act="${f.act}"]${['s', 'd', 'b', 'e'].filter((k) => f[k] !== undefined).map((k) => `[data-${k}="${f[k]}"]`).join('')}`)?.focus({ preventScroll: true });
 }
@@ -555,7 +565,7 @@ function syncBlock() {
 // ---------- timer ----------
 // One timer at a time. It keeps running when the sheet closes or you change page; the bar above the tabs shows it.
 // Keeps time from the clock (not by counting ticks), so it stays right if the phone sleeps or the app is in the background.
-let timer = null, audio = null, scrubbing = null;
+let timer = null, scrubbing = null;
 const tbar = document.getElementById('tbar');
 const exId = () => ctx?.ex ? [ctx.pid, ctx.wk, ctx.v, ctx.ex.si, ctx.ex.di, ctx.ex.bi, ctx.ex.ei].join('|') : null;
 const timeLeft = () => timer.id ? Math.max(0, Math.ceil((timer.end - Date.now()) / 1000)) : timer.left;
@@ -568,27 +578,37 @@ function timerHTML(e, perSide) {
       ${perSide ? `<span class="side muted small" id="side" aria-live="polite">${side === 1 ? 'Side 1 of 2 · switches automatically' : 'Side 2 of 2 · switch sides'}</span>` : ''}</div>`;
 }
 
-// iPhone only lets sound start from a tap, so the audio is unlocked when you press play.
-function unlockAudio() {
-  try {
-    if (navigator.audioSession) navigator.audioSession.type = 'transient'; // a short alert: plays with the silent switch on, dips music instead of stopping it
-    audio ||= new (window.AudioContext || window.webkitAudioContext)();
-    audio.resume().then(() => audio.suspend());
-  } catch { /* no audio */ }
+// The chime is a small WAV made here and played with an <audio> element: iPhone plays those with the silent switch on
+// (Web Audio stays quiet on silent). It only lets an element play by itself after a tap has played it once, hence unlock.
+function chimeWav(times) {
+  const rate = 22050, len = Math.ceil(rate * (times * 1.1 + 0.3)), pcm = new Int16Array(len);
+  for (let r = 0; r < times; r++) [659.25, 880].forEach((f, i) => {
+    const t0 = Math.floor(rate * (r * 1.1 + i * 0.22));
+    for (let n = 0; n < rate * 0.9 && t0 + n < len; n++) {
+      const t = n / rate, env = Math.min(1, t / 0.02) * Math.exp(-t * 5); // soft bell: quick fade in, long fade out
+      pcm[t0 + n] = Math.max(-32767, Math.min(32767, pcm[t0 + n] + Math.sin(2 * Math.PI * f * t) * env * 9000));
+    }
+  });
+  const v = new DataView(new ArrayBuffer(44)), str = (o, x) => [...x].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+  str(0, 'RIFF'); v.setUint32(4, 36 + len * 2, true); str(8, 'WAVEfmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); str(36, 'data'); v.setUint32(40, len * 2, true);
+  const el = new Audio(URL.createObjectURL(new Blob([v, pcm], { type: 'audio/wav' })));
+  el.preload = 'auto';
+  return el;
 }
-// Soft two-note bell: quick fade in, long fade out.
+const chimes = { 1: chimeWav(1), 2: chimeWav(2) };
+function unlockAudio() {
+  for (const el of Object.values(chimes)) {
+    if (el.unlocked) continue;
+    el.muted = true;
+    el.play().then(() => { el.pause(); el.currentTime = 0; el.muted = false; el.unlocked = true; }).catch(() => { el.muted = false; });
+  }
+}
 function chime(times = 2) {
   navigator.vibrate?.([200, 100, 200]);
-  if (!audio) return;
-  audio.resume().then(() => {
-    for (let r = 0; r < times; r++) [659.25, 880].forEach((f, i) => {
-      const t = audio.currentTime + 0.05 + r * 1.1 + i * 0.22, o = audio.createOscillator(), g = audio.createGain();
-      o.type = 'sine'; o.frequency.value = f; o.connect(g); g.connect(audio.destination);
-      g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.2, t + 0.02); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.9);
-      o.start(t); o.stop(t + 0.95);
-    });
-    setTimeout(() => audio.suspend(), times * 1100 + 500);
-  }).catch(() => {});
+  const el = chimes[times];
+  el.muted = false; el.currentTime = 0;
+  el.play().catch(() => { /* not unlocked yet: the toast still shows */ });
 }
 
 // While it runs, the screen is kept awake where the browser allows it.

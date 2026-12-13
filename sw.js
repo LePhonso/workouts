@@ -1,5 +1,5 @@
 // Offline: serve from cache, refresh the cache in the background.
-const CACHE = 'workouts-v16';
+const CACHE = 'workouts-v17';
 const FILES = ['./', 'index.html', 'styles.css', 'app.js', 'data.js', 'icons.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
 self.addEventListener('install', (e) => e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES)).then(() => self.skipWaiting())));
 self.addEventListener('activate', (e) => e.waitUntil(
