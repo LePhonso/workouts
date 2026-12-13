@@ -942,7 +942,11 @@ sheet.addEventListener('submit', (ev) => { ev.preventDefault(); if (formSave) fo
 
 save();
 render();
-if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js');
+if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+  // A new version took over: reload once so it shows right away instead of on the next launch.
+  if (navigator.serviceWorker.controller) navigator.serviceWorker.addEventListener('controllerchange', () => location.reload(), { once: true });
+  navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' });
+}
 // Keyboard: Enter/Space opens exercise rows (role="button").
 app.addEventListener('keydown', (ev) => {
   if ((ev.key === 'Enter' || ev.key === ' ') && ev.target.matches('.ex[data-act]')) { ev.preventDefault(); ev.target.click(); }
