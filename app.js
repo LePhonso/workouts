@@ -165,7 +165,6 @@ function backupBanner() {
 
 // This week at a glance, across all active programs.
 function statsHTML(active) {
-  if (!active.length || !realLogs().length) return '';
   // Same count as History: program days with at least one ticked set this week.
   const thisMon = mondayOf(new Date()).getTime();
   const workouts = groupWorkouts(realLogs()).filter((w) => mondayOf(new Date(w.date + 'T12:00')).getTime() === thisMon).length;
@@ -287,7 +286,7 @@ function blockHTML(b, si, di, bi) {
       ${editing ? `<span><button class="icon ghost" data-act="editex" ${at(ei)} aria-label="Edit ${esc(e.name)}">${ic('pencil', 18)}</button><button class="icon ghost" data-act="delex" ${at(ei)} aria-label="Remove ${esc(e.name)}">${ic('x', 18)}</button></span>` : `<span class="chev">${ic('right', 20)}</span>`}
     </div>`).join('');
   return `<div class="block ${b.ex.length > 1 ? 'ss' : ''} ${done ? 'done' : ''}">
-    <div class="rail"><button class="circle ${done ? 'on' : ''}" ${editing ? 'disabled' : `data-act="tick" data-s="${si}" data-d="${di}" data-b="${bi}"`} aria-label="${esc(b.ex.map((e) => e.name).join(' and '))}, ${esc(b.sets)} set${b.sets === '1' ? '' : 's'}${done ? ', done' : ', mark done'}" aria-pressed="${!!done}">${done ? ic('check', 22) : `<span class="x-sets ${b.sets.length > 2 ? 'long' : ''}">×${esc(b.sets)}</span>`}</button></div>
+    <div class="rail"><button class="circle ${done ? 'on' : ''}" ${editing ? 'disabled' : `data-act="tick" data-s="${si}" data-d="${di}" data-b="${bi}"`} aria-label="${esc(b.ex.map((e) => e.name).join(' and '))}, ${esc(b.sets)} set${b.sets === '1' ? '' : 's'}${done ? ', done' : ', mark done'}" aria-pressed="${!!done}">${done ? ic('check', 22) : `<span class="x-sets ${b.sets.length > 2 ? 'long' : ''}">${esc(b.sets)}</span>`}</button></div>
     <div class="exs">${rows}</div></div>`;
 }
 
