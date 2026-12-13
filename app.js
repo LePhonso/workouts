@@ -578,37 +578,61 @@ function timerHTML(e, perSide) {
       ${perSide ? `<span class="side muted small" id="side" aria-live="polite">${side === 1 ? 'Side 1 of 2 · switches automatically' : 'Side 2 of 2 · switch sides'}</span>` : ''}</div>`;
 }
 
-// The chime is a small WAV made here and played with an <audio> element: iPhone plays those with the silent switch on
-// (Web Audio stays quiet on silent). It only lets an element play by itself after a tap has played it once, hence unlock.
-function chimeWav(times) {
-  const rate = 22050, len = Math.ceil(rate * (times * 1.1 + 0.3)), pcm = new Int16Array(len);
+// Sound: each timer run gets one audio track, silence for the time left and then the chime, played by an <audio> element.
+// iPhone plays <audio> with the silent switch on and keeps it playing when the screen locks (the app's own code is frozen then),
+// so the chime rings on time. While it plays, iPhone shows it on the lock screen; that is cleared when the timer ends or stops.
+const RATE = 8000, CHIME = 2.6; // samples per second; seconds of chime at the end
+const track = new Audio();
+let trackUrl = null;
+function bell(pcm, at, times) { // soft two-note bell: quick fade in, long fade out
   for (let r = 0; r < times; r++) [659.25, 880].forEach((f, i) => {
-    const t0 = Math.floor(rate * (r * 1.1 + i * 0.22));
-    for (let n = 0; n < rate * 0.9 && t0 + n < len; n++) {
-      const t = n / rate, env = Math.min(1, t / 0.02) * Math.exp(-t * 5); // soft bell: quick fade in, long fade out
-      pcm[t0 + n] = Math.max(-32767, Math.min(32767, pcm[t0 + n] + Math.sin(2 * Math.PI * f * t) * env * 9000));
+    const t0 = Math.floor(RATE * (at + r * 1.1 + i * 0.22));
+    for (let n = 0; n < RATE * 0.9 && t0 + n < pcm.length; n++) {
+      const t = n / RATE;
+      pcm[t0 + n] += Math.sin(2 * Math.PI * f * t) * Math.min(1, t / 0.02) * Math.exp(-t * 5) * 45;
     }
   });
+}
+function buildTrack() {
+  const span = timer.perSide ? timer.full * 2 : timer.full;
+  // shortcut: the whole track sits in memory (8 KB a second, ~2.4 MB for 5 min); fine for exercise timers, rethink past ~30 min
+  const pcm = new Uint8ClampedArray(Math.ceil(RATE * (span + CHIME))).fill(128);
+  if (timer.perSide) bell(pcm, timer.full, 1); // switch sides
+  bell(pcm, span, 2);
   const v = new DataView(new ArrayBuffer(44)), str = (o, x) => [...x].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
-  str(0, 'RIFF'); v.setUint32(4, 36 + len * 2, true); str(8, 'WAVEfmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
-  v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); str(36, 'data'); v.setUint32(40, len * 2, true);
-  const el = new Audio(URL.createObjectURL(new Blob([v, pcm], { type: 'audio/wav' })));
-  el.preload = 'auto';
-  return el;
+  str(0, 'RIFF'); v.setUint32(4, 36 + pcm.length, true); str(8, 'WAVEfmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, RATE, true); v.setUint32(28, RATE, true); v.setUint16(32, 1, true); v.setUint16(34, 8, true); str(36, 'data'); v.setUint32(40, pcm.length, true);
+  if (trackUrl) URL.revokeObjectURL(trackUrl);
+  track.src = trackUrl = URL.createObjectURL(new Blob([v, pcm], { type: 'audio/wav' }));
+  if (navigator.mediaSession && window.MediaMetadata) navigator.mediaSession.metadata = new MediaMetadata({ title: timer.name, artist: 'Workout timer' });
+  timer.track = true;
 }
-const chimes = { 1: chimeWav(1), 2: chimeWav(2) };
-function unlockAudio() {
-  for (const el of Object.values(chimes)) {
-    if (el.unlocked) continue;
-    el.muted = true;
-    el.play().then(() => { el.pause(); el.currentTime = 0; el.muted = false; el.unlocked = true; }).catch(() => { el.muted = false; });
+const trackPos = () => (timer.side - 1) * timer.full + (timer.full - timeLeft());
+function playTrack() {
+  if (!timer.track) { buildTrack(); track.addEventListener('loadedmetadata', syncTrack, { once: true }); }
+  track.currentTime = trackPos();
+  track.play().catch(() => { /* sound blocked: the timer still works */ });
+}
+function syncTrack() { if (timer?.id && timer.track) track.currentTime = trackPos(); } // after the slider or ±10 s moved the time
+function clearTrack() {
+  track.pause(); track.removeAttribute('src'); track.load();
+  if (trackUrl) { URL.revokeObjectURL(trackUrl); trackUrl = null; }
+  if (timer) timer.track = false;
+  if (navigator.mediaSession) { navigator.mediaSession.metadata = null; navigator.mediaSession.playbackState = 'none'; }
+}
+track.addEventListener('ended', clearTrack);
+// Lock-screen buttons control the timer: play/pause, and the ±10 s buttons add or take off time.
+if (navigator.mediaSession) {
+  const nudge = (s) => {
+    if (!timer) return;
+    const l = Math.max(0, Math.min(timer.full, timeLeft() + s));
+    timer.left = l; if (timer.id) timer.end = Date.now() + l * 1000;
+    syncTrack(); showTime();
+  };
+  for (const [a, f] of [['play', () => timer && !timer.id && toggleTimer(tbar)], ['pause', () => timer?.id && toggleTimer(tbar)],
+    ['seekbackward', (d) => nudge(d.seekOffset || 10)], ['seekforward', (d) => nudge(-(d.seekOffset || 10))], ['seekto', null], ['previoustrack', null], ['nexttrack', null]]) {
+    try { navigator.mediaSession.setActionHandler(a, f); } catch { /* not supported here */ }
   }
-}
-function chime(times = 2) {
-  navigator.vibrate?.([200, 100, 200]);
-  const el = chimes[times];
-  el.muted = false; el.currentTime = 0;
-  el.play().catch(() => { /* not unlocked yet: the toast still shows */ });
 }
 
 // While it runs, the screen is kept awake where the browser allows it.
@@ -618,7 +642,8 @@ async function keepAwake(on) {
     if (!on && timer?.lock) { timer.lock.release(); timer.lock = null; }
   } catch { /* not supported or refused: the clock-based timer still catches up */ }
 }
-function stopTimer() { if (!timer) return; clearInterval(timer.id); keepAwake(false); timer = null; drawBar(); }
+// keepSound: let the track play out its chime (the timer just finished).
+function stopTimer(keepSound) { if (!timer) return; clearInterval(timer.id); keepAwake(false); if (!keepSound) clearTrack(); timer = null; drawBar(); }
 
 // The timer for the exercise open in the sheet (replaces another exercise's timer).
 function newTimer() {
@@ -656,21 +681,21 @@ function scrubTo(el) {
   timer.left = left;
   if (timer.id) timer.end = Date.now() + left * 1000;
   el.style.setProperty('--p', `${(+el.value / timer.full) * 100}%`);
-  showTime();
+  syncTrack(); showTime();
 }
 addEventListener('pointerdown', (e) => { if (e.target.classList?.contains('scrub')) scrubbing = e.target; });
 addEventListener('pointerup', () => { scrubbing = null; });
 addEventListener('pointercancel', () => { scrubbing = null; });
 
 function toggleTimer(el) {
-  unlockAudio();
   if (sheet.contains(el)) newTimer();
   if (!timer) return;
   if (timer.id) {
-    timer.left = timeLeft(); clearInterval(timer.id); timer.id = null; keepAwake(false);
+    timer.left = timeLeft(); clearInterval(timer.id); timer.id = null; keepAwake(false); track.pause();
   } else {
     timer.started = true; timer.end = Date.now() + timer.left * 1000; keepAwake(true);
     timer.id = setInterval(tick, 250);
+    playTrack();
   }
   drawBar();
   const b = sheetOwns() && sheet.querySelector('[data-act=timer]');
@@ -683,16 +708,17 @@ function tick() {
   showTime();
   if (timeLeft() > 0) return;
   if (timer.perSide && timer.side === 1) { // first side done: switch and keep going
-    chime(1);
+    navigator.vibrate?.(200);
     timer.side = 2; timer.end = Date.now() + timer.full * 1000; showTime();
     const ts = document.getElementById('tside'), ss = sheetOwns() && document.getElementById('side');
     if (ts) ts.textContent = 'Side 2 of 2';
     if (ss) ss.textContent = 'Side 2 of 2 · switch sides';
     return;
   }
-  chime();
+  navigator.vibrate?.([200, 100, 200]);
   const t = timer, here = sheetOwns();
-  stopTimer();
+  stopTimer(true);
+  if (track.paused) clearTrack(); // no sound playing to finish
   try {
     inCtx(t.c, () => {
       const { si, di, bi, ei } = ctx.ex, log = exLog(si, di, bi, ei), next = log.sets.find((s) => !s.ok);

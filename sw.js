@@ -1,5 +1,5 @@
 // Offline: serve from cache, refresh the cache in the background.
-const CACHE = 'workouts-v18';
+const CACHE = 'workouts-v19';
 const FILES = ['./', 'index.html', 'styles.css', 'app.js', 'data.js', 'icons.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
 // cache: 'reload' skips the browser's HTTP cache; without it an update can store the old files.
 self.addEventListener('install', (e) => e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES.map((f) => new Request(f, { cache: 'reload' })))).then(() => self.skipWaiting())));
